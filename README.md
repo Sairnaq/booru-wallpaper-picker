@@ -44,14 +44,30 @@ cd booru-wallpaper-picker
 
 ---
 
-## ⌨️ Niri Configuration
+## ⌨️ Shortcuts & Keybindings
 
-Add to your **`~/.config/niri/config.kdl`**:
+| Shortcut | Description |
+| :--- | :--- |
+| **`Super + \``** *(Backtick / Tilde `~` key, below `Esc` and left of `1`)* | Open / toggle Booru Wallpaper Browser |
 
+### In Niri (`~/.config/niri/config.kdl`):
 ```kdl
 binds {
+    // Mod + Backtick / Tilde (the key below Esc, left of 1)
     Mod+Grave { spawn "booru-picker"; }
 }
+```
+
+### In Hyprland (`~/.config/hypr/hyprland.conf`):
+```ini
+# Super + Backtick / Tilde
+bind = SUPER, grave, exec, booru-picker
+```
+
+### In Sway (`~/.config/sway/config`):
+```ini
+# Super + Backtick / Tilde
+bindsym $mod+grave exec booru-picker
 ```
 
 ---
