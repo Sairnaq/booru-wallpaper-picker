@@ -1,45 +1,35 @@
-# 🌌 Booru Wallpaper Picker (Standalone for Niri, Noctalia & Wayland)
+# 🌌 Booru Wallpaper Picker (CachyOS, Niri & Noctalia)
 
-A completely standalone, zero-dependency **Quickshell (QML)** layer-shell overlay designed for **Niri**, **Noctalia**, **Hyprland**, and **Sway**. It lets you search, filter by color, inspect high-res art, and apply wallpapers using your native Wayland wallpaper daemon (`swww`, `hyprpaper`, `swaybg`, `wbg`, `mpvpaper`, or `feh`).
+A high-performance, standalone **Quickshell (QML)** layer-shell overlay designed specifically for **CachyOS**, **Niri**, **Noctalia**, and **Wayland**. It allows you to search, filter by color, inspect high-res anime & fantasy art, and apply wallpapers with smooth transitions via **`swww`** (or `hyprpaper`/`swaybg`).
 
 ---
 
-## ✨ Key Features
+## ✨ Features Tailored for CachyOS + Niri
 
-- **🛡️ 100% Standalone**: Zero reliance on Omarchy or custom shell frameworks. Runs anywhere `quickshell` is available.
-- **🎨 Noctalia-Inspired Modern Design**: Frosted glass dark theme (`#161922`), rounded cards, smooth transitions, and glowing blue accents.
-- **🖥️ Auto Screen-Sensing for Niri & Wayland**:
-  - Automatically queries `niri msg -j outputs`, `hyprctl monitors -j`, or `wlr-randr --json`.
-  - Automatically filters out vertical/distorted crops and labels matching widescreen aspect ratios (`✨ 16:10 Fit`, `✨ 16:9 Fit`).
-- **🎨 Neutral Color Palette Filtering**:
-  - Filter with 1-click swatches: **`Green`**, **`Blue`**, **`Purple`**, **`Red`**, **`Yellow`**, **`Pink`**, **`Cyan`**, **`Orange`**, **`Monochrome`**, **`White`**, and **`All`**.
-- **🌐 5 Booru Search Engines**:
+- **⚡ CachyOS Optimized**:
+  - Auto-initializes **`swww-daemon`** with hardware-accelerated animated transitions.
+  - Automatically triggers **`matugen`** or **`wallust`** color generation if installed on your system.
+- **🖥️ Native Niri IPC**:
+  - Queries **`niri msg -j outputs`** to auto-sense display resolution (e.g. `16:10`, `16:9`, `21:9`) and prioritize widescreen wallpapers.
+- **🎨 Noctalia-Inspired Design**:
+  - Frosted glass dark theme (`#161922`), rounded cards, smooth transitions, and glowing Noctalia blue accents.
+- **🎨 10-Color Palette Swatches**:
+  - Filter with 1-click swatches: `Green`, `Blue`, `Purple`, `Red`, `Yellow`, `Pink`, `Cyan`, `Orange`, `Monochrome`, `White`, and `All`.
+- **🔍 Fullscreen Inspection Lightbox**:
+  - Inspect artwork in high resolution, view author credits, and navigate with `Left`/`Right` arrow keys before saving.
+- **🏷️ Multi-Tag Search**:
+  - Search using comma separation (e.g. `landscape, night sky, castle`) with live autocomplete suggestions.
+- **🌐 5 Booru Engines**:
   - `Konachan`, `yande.re`, `Danbooru`, `Gelbooru`, and `Zerochan` (SFW curated).
-- **🔍 Fullscreen Inspection Modal**:
-  - Click any card to inspect full high-resolution artwork, resolution details, and artist tags before applying.
-  - Navigate between wallpapers using `Left` and `Right` arrow keys directly in preview mode.
-- **⚡ Universal Wallpaper Setter Support**:
-  - Automatically uses **`swww`** *(smooth wave transitions)*, **`hyprpaper`**, **`swaybg`**, **`wbg`**, **`mpvpaper`**, **`feh`**, or custom script at `~/.config/wallpaper/set.sh`.
 
 ---
 
-## ⌨️ Shortcuts & Keybindings
+## 📦 Dependencies (CachyOS / Arch)
 
-### In Niri (`~/.config/niri/config.kdl`):
-```kdl
-binds {
-    Mod+Grave { spawn "booru-picker"; }
-}
-```
-
-### In Hyprland (`~/.config/hypr/hyprland.conf`):
-```ini
-bind = SUPER, grave, exec, booru-picker
-```
-
-### In Sway (`~/.config/sway/config`):
-```ini
-bindsym $mod+grave exec booru-picker
+```bash
+# Install Quickshell and swww via pacman / paru
+sudo pacman -S swww
+paru -S quickshell-git
 ```
 
 ---
@@ -50,6 +40,18 @@ bindsym $mod+grave exec booru-picker
 git clone https://github.com/Sairnaq/booru-wallpaper-picker.git
 cd booru-wallpaper-picker
 ./install.sh
+```
+
+---
+
+## ⌨️ Niri Configuration
+
+Add to your **`~/.config/niri/config.kdl`**:
+
+```kdl
+binds {
+    Mod+Grave { spawn "booru-picker"; }
+}
 ```
 
 ---
