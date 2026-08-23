@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# Standalone Launcher for Booru Wallpaper Picker (Niri, Noctalia, Hyprland, Sway)
+# ==============================================================================
+
+set -euo pipefail
+
+APP_DIR="$HOME/.local/share/booru-wallpaper-picker"
+
+if [ ! -d "$APP_DIR" ]; then
+    APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+fi
+
+# Check if quickshell is already running this profile
+PID=$(pgrep -f "quickshell.*booru-wallpaper-picker" || true)
+
+if [ -n "$PID" ]; then
+    # Toggle off by closing the instance
+    kill "$PID" 2>/dev/null || true
+else
+    # Launch quickshell with the standalone package
+    quickshell -p "$APP_DIR" >/dev/null 2>&1 &
+fi

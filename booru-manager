@@ -1,0 +1,537 @@
+#!/usr/bin/env python3
+"""Standalone Booru Wallpaper & Image Manager Backend for Niri, Noctalia, Hyprland, and generic Wayland."""
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+WALLPAPER_DIR = Path.home() / "Pictures" / "Wallpapers"
+BOORU_DIR = WALLPAPER_DIR / "Booru"
+USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36"
+
+COLOR_TAG_MAP = {
+    "green": "green",
+    "blue": "blue",
+    "purple": "purple",
+    "red": "red",
+    "gold": "yellow",
+    "yellow": "yellow",
+    "pink": "pink",
+    "dark": "monochrome",
+    "black": "monochrome",
+    "white": "white",
+    "cyan": "cyan",
+    "teal": "teal",
+    "orange": "orange",
+}
+
+PROVIDERS = {
+    "konachan": {
+        "name": "Konachan (Wallpapers)",
+        "api": "https://konachan.net/post.json",
+        "tag_api": "https://konachan.net/tag.json?order=count&limit=8&name={query}*",
+    },
+    "yandere": {
+        "name": "yande.re (High-Res)",
+        "api": "https://yande.re/post.json",
+        "tag_api": "https://yande.re/tag.json?order=count&limit=8&name={query}*",
+    },
+    "danbooru": {
+        "name": "Danbooru",
+        "api": "https://danbooru.donmai.us/posts.json",
+        "tag_api": "https://danbooru.donmai.us/tags.json?search[name_matches]={query}*&search[order]=count&limit=8",
+    },
+    "gelbooru": {
+        "name": "Gelbooru",
+        "api": "https://gelbooru.com/index.php?page=dapi&s=post&q=index&json=1",
+        "tag_api": "https://gelbooru.com/index.php?page=dapi&s=tag&q=index&json=1&name_pattern={query}%&limit=8",
+    },
+    "zerochan": {
+        "name": "Zerochan (SFW Only)",
+        "api": "https://www.zerochan.net/?json",
+        "tag_api": "",
+    },
+}
+
+
+def normalize_tags(raw_tags: str) -> list[str]:
+    if not raw_tags or not raw_tags.strip():
+        return []
+
+    if "," in raw_tags:
+        chunks = raw_tags.split(",")
+        tags = []
+        for c in chunks:
+            c = c.strip()
+            if c:
+                tags.append(re.sub(r"\s+", "_", c))
+        return tags
+    else:
+        return [t.strip() for t in raw_tags.split() if t.strip()]
+
+
+def get_screen_info() -> dict:
+    """Auto-detect focused monitor resolution and aspect ratio from Niri, Hyprland, wlr-randr, or fallback."""
+    width = 1920
+    height = 1080
+    name = "Default"
+
+    # 1. Try Niri outputs (niri msg -j outputs)
+    try:
+        out = subprocess.check_output(["niri", "msg", "-j", "outputs"], stderr=subprocess.DEVNULL, timeout=2)
+        outputs = json.loads(out)
+        if isinstance(outputs, dict):
+            for mon_name, mon_data in outputs.items():
+                modes = mon_data.get("modes", [])
+                curr_idx = mon_data.get("current_mode", 0)
+                if modes and len(modes) > curr_idx:
+                    width = modes[curr_idx].get("width", width)
+                    height = modes[curr_idx].get("height", height)
+                    name = mon_name
+                    break
+    except Exception:
+        pass
+
+    # 2. Try Hyprland monitors (hyprctl monitors -j)
+    if name == "Default":
+        try:
+            out = subprocess.check_output(["hyprctl", "monitors", "-j"], stderr=subprocess.DEVNULL, timeout=2)
+            monitors = json.loads(out)
+            if monitors and isinstance(monitors, list):
+                focused = next((m for m in monitors if m.get("focused")), monitors[0])
+                width = focused.get("width", 1920)
+                height = focused.get("height", 1080)
+                name = focused.get("name", "eDP-1")
+        except Exception:
+            pass
+
+    # 3. Try wlr-randr
+    if name == "Default":
+        try:
+            out = subprocess.check_output(["wlr-randr", "--json"], stderr=subprocess.DEVNULL, timeout=2)
+            monitors = json.loads(out)
+            if monitors and isinstance(monitors, list):
+                modes = monitors[0].get("modes", [])
+                for m in modes:
+                    if m.get("current"):
+                        width = m.get("width", 1920)
+                        height = m.get("height", 1080)
+                        name = monitors[0].get("name", "Default")
+                        break
+        except Exception:
+            pass
+
+    aspect = round(width / max(1, height), 2)
+    ratio_label = f"{aspect}:1"
+    if 1.70 <= aspect <= 1.85:
+        ratio_label = "16:9"
+    elif 1.55 <= aspect < 1.70:
+        ratio_label = "16:10"
+    elif 2.30 <= aspect <= 2.45:
+        ratio_label = "21:9"
+    elif 3.40 <= aspect <= 3.65:
+        ratio_label = "32:9"
+    elif 1.25 <= aspect <= 1.40:
+        ratio_label = "4:3"
+
+    return {
+        "monitor": name,
+        "width": width,
+        "height": height,
+        "aspect_ratio": aspect,
+        "ratio_label": ratio_label,
+        "resolution_str": f"{width}×{height}",
+    }
+
+
+def http_get(url: str, timeout: int = 10) -> bytes:
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": USER_AGENT,
+            "Accept": "application/json, text/plain, */*",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read()
+
+
+def search_booru(
+    provider: str,
+    tags: str,
+    page: int = 1,
+    limit: int = 24,
+    sfw: bool = True,
+    auto_fit: bool = True,
+    color: str = "",
+) -> list[dict]:
+    p_key = provider.lower()
+    if p_key not in PROVIDERS:
+        p_key = "konachan"
+
+    screen = get_screen_info()
+    target_aspect = screen["aspect_ratio"]
+    min_w = min(1920, screen["width"])
+
+    tag_list = normalize_tags(tags)
+    color_key = (color or "").lower().strip()
+
+    if color_key in COLOR_TAG_MAP:
+        mapped_color_tag = COLOR_TAG_MAP[color_key]
+        if mapped_color_tag not in tag_list:
+            tag_list.append(mapped_color_tag)
+
+    if sfw:
+        if p_key == "gelbooru":
+            if not any("rating:" in t for t in tag_list):
+                tag_list.append("rating:general")
+        elif p_key in ("konachan", "yandere", "danbooru"):
+            if not any("rating:" in t for t in tag_list):
+                tag_list.append("rating:safe")
+
+    if auto_fit:
+        if p_key == "danbooru" and not any(t.startswith("ratio:") or t.startswith("width:") for t in tag_list):
+            tag_list.append("ratio:wide")
+        elif p_key in ("konachan", "yandere") and not any(t.startswith("width:") for t in tag_list):
+            tag_list.append(f"width:>={min_w}")
+
+    tag_str = " ".join(tag_list)
+    results = []
+
+    try:
+        if p_key in ("konachan", "yandere"):
+            url = f"{PROVIDERS[p_key]['api']}?tags={urllib.parse.quote(tag_str)}&limit={limit * 2 if auto_fit else limit}&page={page}"
+            data = json.loads(http_get(url).decode("utf-8", errors="ignore"))
+            for item in data:
+                sample = item.get("sample_url") or item.get("file_url") or item.get("preview_url")
+                file_url = item.get("file_url") or sample
+                preview = item.get("preview_url") or sample
+                w = item.get("width") or 1920
+                h = item.get("height") or 1080
+                item_aspect = round(w / max(1, h), 2)
+                results.append({
+                    "id": str(item.get("id")),
+                    "provider": p_key,
+                    "preview_url": preview,
+                    "sample_url": sample,
+                    "file_url": file_url,
+                    "width": w,
+                    "height": h,
+                    "aspect_ratio": item_aspect,
+                    "tags": item.get("tags", ""),
+                    "author": item.get("author", "Unknown"),
+                    "rating": item.get("rating", "s"),
+                    "source": item.get("source", ""),
+                })
+
+        elif p_key == "danbooru":
+            url = f"{PROVIDERS[p_key]['api']}?tags={urllib.parse.quote(tag_str)}&limit={limit * 2 if auto_fit else limit}&page={page}"
+            data = json.loads(http_get(url).decode("utf-8", errors="ignore"))
+            for item in data:
+                if not item.get("file_url") and not item.get("large_file_url") and not item.get("preview_file_url"):
+                    continue
+                file_url = item.get("large_file_url") or item.get("file_url") or item.get("preview_file_url")
+                preview = item.get("preview_file_url") or file_url
+                w = item.get("image_width") or 1920
+                h = item.get("image_height") or 1080
+                item_aspect = round(w / max(1, h), 2)
+                results.append({
+                    "id": str(item.get("id")),
+                    "provider": p_key,
+                    "preview_url": preview,
+                    "sample_url": file_url,
+                    "file_url": item.get("file_url") or file_url,
+                    "width": w,
+                    "height": h,
+                    "aspect_ratio": item_aspect,
+                    "tags": item.get("tag_string", ""),
+                    "author": item.get("tag_string_artist", "Unknown"),
+                    "rating": item.get("rating", "g"),
+                    "source": item.get("source", ""),
+                })
+
+        elif p_key == "gelbooru":
+            url = f"{PROVIDERS[p_key]['api']}&tags={urllib.parse.quote(tag_str)}&limit={limit * 2 if auto_fit else limit}&pid={page - 1}"
+            raw = http_get(url).decode("utf-8", errors="ignore")
+            data = json.loads(raw)
+            posts = data.get("post", []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
+            for item in posts:
+                file_url = item.get("file_url")
+                sample = item.get("sample_url") or file_url
+                preview = item.get("preview_url") or sample
+                w = item.get("width") or 1920
+                h = item.get("height") or 1080
+                item_aspect = round(w / max(1, h), 2)
+                results.append({
+                    "id": str(item.get("id")),
+                    "provider": p_key,
+                    "preview_url": preview,
+                    "sample_url": sample,
+                    "file_url": file_url,
+                    "width": w,
+                    "height": h,
+                    "aspect_ratio": item_aspect,
+                    "tags": item.get("tags", ""),
+                    "author": item.get("creator_id", "Unknown"),
+                    "rating": item.get("rating", "general"),
+                    "source": item.get("source", ""),
+                })
+
+        elif p_key == "zerochan":
+            zero_query = tag_str or color_key or "landscape"
+            url = f"https://www.zerochan.net/{urllib.parse.quote(zero_query)}?json&p={page}&l={limit * 2 if auto_fit else limit}"
+            if color_key:
+                url += f"&c={urllib.parse.quote(color_key)}"
+            raw = http_get(url).decode("utf-8", errors="ignore")
+            data = json.loads(raw)
+            items = data.get("items", []) if isinstance(data, dict) else []
+            for item in items:
+                thumb = item.get("thumbnail") or item.get("large")
+                file_url = item.get("large") or thumb
+                w = item.get("width") or 1920
+                h = item.get("height") or 1080
+                item_aspect = round(w / max(1, h), 2)
+                results.append({
+                    "id": str(item.get("id")),
+                    "provider": p_key,
+                    "preview_url": thumb,
+                    "sample_url": file_url,
+                    "file_url": file_url,
+                    "width": w,
+                    "height": h,
+                    "aspect_ratio": item_aspect,
+                    "tags": " ".join(item.get("tags", [])),
+                    "author": item.get("tag", "Zerochan"),
+                    "rating": "safe",
+                    "source": f"https://www.zerochan.net/{item.get('id')}",
+                })
+
+    except Exception as e:
+        sys.stderr.write(f"Search error ({p_key}): {e}\n")
+
+    if auto_fit and results:
+        filtered = [r for r in results if r["aspect_ratio"] >= 1.25]
+        if not filtered:
+            filtered = results
+
+        def score_item(item):
+            aspect_diff = abs(item["aspect_ratio"] - target_aspect)
+            res_penalty = 0
+            if item["width"] < screen["width"] or item["height"] < screen["height"]:
+                res_penalty = 0.5
+            return aspect_diff + res_penalty
+
+        filtered.sort(key=score_item)
+        results = filtered[:limit]
+
+        for r in results:
+            aspect_diff = abs(r["aspect_ratio"] - target_aspect)
+            if aspect_diff <= 0.10:
+                r["fit_badge"] = f"✨ {screen['ratio_label']} Fit"
+            elif r["aspect_ratio"] >= 1.5:
+                r["fit_badge"] = "Widescreen"
+            else:
+                r["fit_badge"] = f"{r['aspect_ratio']}:1"
+
+    return results
+
+
+def get_tag_suggestions(provider: str, query: str) -> list[dict]:
+    p_key = provider.lower()
+    if p_key not in PROVIDERS or not PROVIDERS[p_key]["tag_api"]:
+        p_key = "konachan"
+
+    query = query.strip().replace(" ", "_")
+    if not query:
+        return []
+
+    url = PROVIDERS[p_key]["tag_api"].format(query=urllib.parse.quote(query))
+    suggestions = []
+
+    try:
+        raw = http_get(url).decode("utf-8", errors="ignore")
+        data = json.loads(raw)
+        if isinstance(data, list):
+            for item in data:
+                name = item.get("name")
+                count = item.get("count") or item.get("post_count") or 0
+                if name:
+                    suggestions.append({"name": name, "count": count})
+    except Exception as e:
+        sys.stderr.write(f"Tag suggest error: {e}\n")
+
+    return suggestions
+
+
+def apply_wallpaper_native(file_path: Path) -> bool:
+    """Set wallpaper using whichever Wayland or X11 daemon is installed (swww, hyprpaper, swaybg, wbg, etc.)."""
+    p_str = str(file_path.resolve())
+
+    # 1. Custom hook if user has one
+    custom_hook = Path.home() / ".config" / "wallpaper" / "set.sh"
+    if custom_hook.exists() and os.access(custom_hook, os.X_OK):
+        subprocess.run([str(custom_hook), p_str], check=False)
+        return True
+
+    # 2. swww
+    if shutil.which("swww"):
+        subprocess.run(["swww", "img", p_str, "--transition-type", "wave", "--transition-fps", "60"], check=False)
+        return True
+
+    # 3. hyprpaper
+    if shutil.which("hyprpaper") and shutil.which("hyprctl"):
+        subprocess.run(["hyprctl", "hyprpaper", "preload", p_str], check=False)
+        subprocess.run(["hyprctl", "hyprpaper", "wallpaper", f",{p_str}"], check=False)
+        return True
+
+    # 4. swaybg
+    if shutil.which("swaybg"):
+        subprocess.run(["killall", "-9", "swaybg"], stderr=subprocess.DEVNULL, check=False)
+        subprocess.Popen(["swaybg", "-i", p_str, "-m", "fill"])
+        return True
+
+    # 5. wbg
+    if shutil.which("wbg"):
+        subprocess.run(["killall", "-9", "wbg"], stderr=subprocess.DEVNULL, check=False)
+        subprocess.Popen(["wbg", p_str])
+        return True
+
+    # 6. mpvpaper
+    if shutil.which("mpvpaper"):
+        subprocess.run(["killall", "-9", "mpvpaper"], stderr=subprocess.DEVNULL, check=False)
+        subprocess.Popen(["mpvpaper", "*", p_str])
+        return True
+
+    # 7. feh
+    if shutil.which("feh"):
+        subprocess.run(["feh", "--bg-fill", p_str], check=False)
+        return True
+
+    # 8. Omarchy fallback if present
+    if shutil.which("omarchy"):
+        subprocess.run(["omarchy", "theme", "bg", "set", p_str], check=False)
+        return True
+
+    # Fallback symlink
+    symlink_target = Path.home() / ".current_wallpaper"
+    try:
+        if symlink_target.is_symlink() or symlink_target.exists():
+            symlink_target.unlink()
+        symlink_target.symlink_to(file_path)
+    except Exception:
+        pass
+
+    return True
+
+
+def download_image(url: str, item_id: str, provider: str, set_wallpaper: bool = False) -> dict:
+    BOORU_DIR.mkdir(parents=True, exist_ok=True)
+    ext = os.path.splitext(urllib.parse.urlparse(url).path)[1] or ".jpg"
+    filename = f"{provider}_{item_id}{ext}"
+    dest = BOORU_DIR / filename
+
+    try:
+        if not dest.exists() or dest.stat().st_size == 0:
+            req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                dest.write_bytes(resp.read())
+
+        result = {
+            "status": "success",
+            "path": str(dest),
+            "filename": filename,
+            "wallpaper_set": False,
+        }
+
+        if set_wallpaper:
+            apply_wallpaper_native(dest)
+            result["wallpaper_set"] = True
+
+        return result
+    except Exception as e:
+        return {"status": "error", "message": str(e)}
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Standalone Booru Wallpaper Manager for Niri & Wayland")
+    sub = parser.add_subparsers(dest="action")
+
+    # search
+    p_search = sub.add_parser("search")
+    p_search.add_argument("--provider", default="konachan")
+    p_search.add_argument("--tags", default="landscape")
+    p_search.add_argument("--color", default="")
+    p_search.add_argument("--page", type=int, default=1)
+    p_search.add_argument("--limit", type=int, default=24)
+    p_search.add_argument("--sfw", type=int, default=1)
+    p_search.add_argument("--auto-fit", type=int, default=1)
+
+    # screen-info
+    sub.add_parser("screen-info")
+
+    # suggest
+    p_sug = sub.add_parser("suggest")
+    p_sug.add_argument("--provider", default="konachan")
+    p_sug.add_argument("--query", required=True)
+
+    # download
+    p_down = sub.add_parser("download")
+    p_down.add_argument("--url", required=True)
+    p_down.add_argument("--id", required=True)
+    p_down.add_argument("--provider", default="konachan")
+    p_down.add_argument("--set-wallpaper", action="store_true")
+
+    # set-bg
+    p_bg = sub.add_parser("set-bg")
+    p_bg.add_argument("--path", required=True)
+
+    # providers
+    sub.add_parser("providers")
+
+    args = parser.parse_args()
+
+    if args.action == "search":
+        items = search_booru(
+            provider=args.provider,
+            tags=args.tags,
+            page=args.page,
+            limit=args.limit,
+            sfw=bool(args.sfw),
+            auto_fit=bool(args.auto_fit),
+            color=args.color,
+        )
+        print(json.dumps(items))
+
+    elif args.action == "screen-info":
+        info = get_screen_info()
+        print(json.dumps(info))
+
+    elif args.action == "suggest":
+        sugs = get_tag_suggestions(args.provider, args.query)
+        print(json.dumps(sugs))
+
+    elif args.action == "download":
+        res = download_image(args.url, args.id, args.provider, set_wallpaper=args.set_wallpaper)
+        print(json.dumps(res))
+
+    elif args.action == "set-bg":
+        apply_wallpaper_native(Path(args.path))
+        print(json.dumps({"status": "success", "path": args.path}))
+
+    elif args.action == "providers":
+        p_list = [{"id": k, "name": v["name"]} for k, v in PROVIDERS.items()]
+        print(json.dumps(p_list))
+
+    else:
+        parser.print_help()
+
+
+if __name__ == "__main__":
+    main()
